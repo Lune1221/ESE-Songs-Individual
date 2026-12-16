@@ -44,7 +44,8 @@ jobs:
           """ESE の曲(1フォルダ=1曲)ごとの zip を、GitHub Releases に置く。
           差分更新・途中再開に対応。状態は songs.json(リポジトリにコミット)に保存する。"""
           import hashlib, json, os, re, shutil, ssl, subprocess, sys, tempfile, time, unicodedata
-          import urllib.parse, urllib.request, zipfile
+          import threading, urllib.parse, urllib.request, zipfile
+          from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
           BASE = os.environ.get("ESE_BASE", "https://ese.tjadataba.se")
           API = BASE + "/api/v1/repos/ESE/ESE"
@@ -57,6 +58,8 @@ jobs:
           ONLY = (os.environ.get("ONLY_GENRE") or "").strip()
           UPLOAD_SLEEP = float(os.environ.get("UPLOAD_SLEEP") or 1.5)
           CHECKPOINT = 200
+          WORKERS = int(os.environ.get("WORKERS") or 3)   # 同時に処理する曲数(ESE と GitHub への負荷に配慮して控えめ)
+          LOCK = threading.RLock()
           DRY = os.environ.get("DRY_RUN") == "1"
           START = time.time()
           CTX = None
@@ -131,11 +134,12 @@ jobs:
 
 
           def save_db(db):
-              db["updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-              tmp = DB_PATH + ".tmp"
-              with open(tmp, "w", encoding="utf-8") as f:
-                  json.dump(db, f, ensure_ascii=False, separators=(",", ":"))
-              os.replace(tmp, DB_PATH)
+              with LOCK:
+                  db["updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                  tmp = DB_PATH + ".tmp"
+                  with open(tmp, "w", encoding="utf-8") as f:
+                      json.dump(db, f, ensure_ascii=False, separators=(",", ":"))
+                  os.replace(tmp, DB_PATH)
 
 
           def commit(msg):
@@ -182,7 +186,9 @@ jobs:
                   if p.returncode == 0:
                       return
                   last = (p.stderr or p.stdout).strip()
-                  time.sleep(10 * (i + 1))
+                  low = last.lower()
+                  slow = "rate limit" in low or "secondary" in low or "abuse" in low
+                  time.sleep((60 if slow else 10) * (i + 1))
               raise RuntimeError("upload 失敗: " + last)
 
 
@@ -222,6 +228,46 @@ jobs:
                   with open(out, "a") as f:
                       f.write(line)
               print(line.replace("\n", "  ").strip())
+
+
+          def process(db, genre, title, sha):
+              """1曲ぶん: 取得 → zip → アップロード(複数スレッドで並列実行される)"""
+              key = f"{genre}/{title}"
+              tmp = tempfile.mkdtemp()
+              rel = None
+              try:
+                  t0 = time.time()
+                  res = build_zip(genre, title, sha, tmp)
+                  if res is None:
+                      return ("skip", key, "ファイルなし")
+                  name, zpath = res
+                  size = os.path.getsize(zpath)
+                  if size > 1.9 * 2**30:
+                      return ("skip", key, "1.9GiB 超")
+                  t1 = time.time()
+                  with LOCK:
+                      old = db["songs"].get(key)
+                      if old:
+                          tag = old["tag"]
+                      else:
+                          rel = pick_release(db, genre)
+                          rel["count"] += 1          # 先に枠を確保(失敗したら戻す)
+                          tag = rel["tag"]
+                  try:
+                      upload(tag, zpath)
+                  except Exception:
+                      if rel:
+                          with LOCK:
+                              rel["count"] -= 1
+                      raise
+                  t2 = time.time()
+                  with LOCK:
+                      db["songs"][key] = {"genre": genre, "title": title, "sha": sha, "tag": tag,
+                                          "asset": name, "size": size}
+                  time.sleep(UPLOAD_SLEEP if not DRY else 0)
+                  return ("ok", key, f"取得 {t1 - t0:.0f}秒 / アップロード {t2 - t1:.0f}秒 / {size // 1024} KB")
+              finally:
+                  shutil.rmtree(tmp, ignore_errors=True)
 
 
           def main():
@@ -264,62 +310,54 @@ jobs:
               if removed:
                   print(f"削除: {removed} 曲", flush=True)
 
-              print(f"処理対象: {len(todo)} 曲", flush=True)
-              done = since = consec = 0
-              aborted = False
+              print(f"処理対象: {len(todo)} 曲(同時 {WORKERS} 曲)", flush=True)
+              done = since = consec = submitted = 0
+              aborted = stop = False
               skipped = set()
-              tmp = tempfile.mkdtemp()
+              it = iter(todo)
+              inflight = {}
               try:
-                  for genre, title, sha in todo:
-                      if done >= MAX_PER_RUN or time.time() - START > STOP_AFTER:
-                          break
-                      key = f"{genre}/{title}"
-                      zpath = None
-                      try:
-                          res = build_zip(genre, title, sha, tmp)
-                          if res is None:
-                              print(f"スキップ(ファイルなし): {key}", flush=True)
-                              skipped.add(key)
-                              continue
-                          name, zpath = res
-                          size = os.path.getsize(zpath)
-                          if size > 1.9 * 2**30:
-                              print(f"スキップ(1.9GiB 超): {key}", flush=True)
-                              skipped.add(key)
-                              continue
-                          old = db["songs"].get(key)
-                          rel = None
-                          if old:
-                              tag = old["tag"]
-                          else:
-                              rel = pick_release(db, genre)
-                              tag = rel["tag"]
-                          upload(tag, zpath)
-                          if rel:
-                              rel["count"] += 1
-                          db["songs"][key] = {"genre": genre, "title": title, "sha": sha, "tag": tag,
-                                              "asset": name, "size": size}
-                          done += 1
-                          since += 1
-                          consec = 0
-                          print(f"[{done}] ok: {key}", flush=True)
+                  with ThreadPoolExecutor(WORKERS) as pool:
+                      while True:
+                          while not stop and len(inflight) < WORKERS * 2:
+                              if submitted >= MAX_PER_RUN or time.time() - START > STOP_AFTER:
+                                  stop = True
+                                  break
+                              try:
+                                  item = next(it)
+                              except StopIteration:
+                                  stop = True
+                                  break
+                              inflight[pool.submit(process, db, *item)] = item
+                              submitted += 1
+                          if not inflight:
+                              break
+                          finished, _ = wait(list(inflight), return_when=FIRST_COMPLETED)
+                          for f in finished:
+                              genre, title, _sha = inflight.pop(f)
+                              key = f"{genre}/{title}"
+                              try:
+                                  status, _k, info = f.result()
+                              except Exception as e:
+                                  consec += 1
+                                  print(f"失敗: {key} ({e})", flush=True)
+                                  if consec >= 5 and not stop:
+                                      print("!! 連続で失敗したため、この実行を終了します(レート制限の可能性)", flush=True)
+                                      aborted = stop = True
+                                  continue
+                              consec = 0
+                              if status == "skip":
+                                  print(f"スキップ({info}): {key}", flush=True)
+                                  skipped.add(key)
+                              else:
+                                  done += 1
+                                  since += 1
+                                  print(f"[{done}] ok: {key}  ({info})", flush=True)
                           if since >= CHECKPOINT:
                               save_db(db)
                               commit(f"checkpoint: {done} songs")
                               since = 0
-                      except Exception as e:
-                          consec += 1
-                          print(f"失敗: {key} ({e})", flush=True)
-                          if consec >= 5:
-                              print("!! 連続で失敗したため、この実行を終了します(レート制限の可能性)", flush=True)
-                              aborted = True
-                              break
-                      finally:
-                          if zpath and os.path.exists(zpath):
-                              os.remove(zpath)
-                      time.sleep(UPLOAD_SLEEP if not DRY else 0)
               finally:
-                  shutil.rmtree(tmp, ignore_errors=True)
                   save_db(db)
                   commit(f"update songs.json ({done} songs)")
 
