@@ -1,0 +1,340 @@
+name: Build per-song archives
+
+on:
+  workflow_dispatch:
+    inputs:
+      genre:
+        description: "このジャンルだけ処理する(空欄なら全ジャンル) 例: 09 Namco Original"
+        required: false
+        default: ""
+  schedule:
+    - cron: "30 3 * * *"   # 毎日 03:30 UTC。変更があった曲だけ処理します
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: build-songs
+  cancel-in-progress: false
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Build per-song zips and upload
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ONLY_GENRE: ${{ github.event.inputs.genre }}
+        run: |
+          cat > build_songs.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """ESE の曲(1フォルダ=1曲)ごとの zip を、GitHub Releases に置く。
+          差分更新・途中再開に対応。状態は songs.json(リポジトリにコミット)に保存する。"""
+          import hashlib, json, os, re, shutil, ssl, subprocess, sys, tempfile, time, unicodedata
+          import urllib.parse, urllib.request, zipfile
+
+          BASE = os.environ.get("ESE_BASE", "https://ese.tjadataba.se")
+          API = BASE + "/api/v1/repos/ESE/ESE"
+          MEDIA = BASE + "/ESE/ESE/media/branch/master/"
+          DB_PATH = "songs.json"
+          HDR = {"User-Agent": "ese-songs-individual/1.0"}
+          MAX_ASSETS = int(os.environ.get("MAX_ASSETS_PER_RELEASE") or 900)   # Release 1つあたり(上限は1000)
+          STOP_AFTER = float(os.environ.get("STOP_AFTER_MIN") or 320) * 60     # 6時間制限の手前で止めて次の実行へ
+          MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN") or 1000000)
+          ONLY = (os.environ.get("ONLY_GENRE") or "").strip()
+          UPLOAD_SLEEP = float(os.environ.get("UPLOAD_SLEEP") or 1.5)
+          CHECKPOINT = 200
+          DRY = os.environ.get("DRY_RUN") == "1"
+          START = time.time()
+          CTX = None
+
+
+          def http(url, retries=4):
+              global CTX
+              for i in range(retries):
+                  try:
+                      return urllib.request.urlopen(urllib.request.Request(url, headers=HDR), timeout=60, context=CTX)
+                  except Exception as e:
+                      reason = getattr(e, "reason", e)
+                      if isinstance(reason, ssl.SSLCertVerificationError) and CTX is None and os.environ.get("ESE_INSECURE") != "0":
+                          print("!! 証明書の検証に失敗したため、検証なしで続行します", flush=True)
+                          CTX = ssl._create_unverified_context()
+                          continue
+                      if i == retries - 1:
+                          raise
+                      time.sleep(2 * (i + 1))
+
+
+          def api(path):
+              return json.load(http(f"{API}/{path}"))
+
+
+          def tree_entries(sha, recursive):
+              """git/trees を、ページサイズに依存せず最後まで取得する"""
+              out, seen, page = [], set(), 1
+              while True:
+                  q = ("recursive=true&" if recursive else "") + f"per_page=1000&page={page}"
+                  d = api(f"git/trees/{sha}?{q}")
+                  new = []
+                  for t in d.get("tree") or []:
+                      k = (t["path"], t["sha"])
+                      if k not in seen:
+                          seen.add(k)
+                          new.append(t)
+                  out += new
+                  total = d.get("total_count") or 0
+                  if not new or (total and len(out) >= total) or page > 5000:
+                      break
+                  page += 1
+              return out
+
+
+          def list_genres():
+              r = api("contents/?ref=master")
+              return [(e["name"], e["sha"]) for e in r if e["type"] == "dir" and re.match(r"^\d", e["name"])]
+
+
+          def ascii_slug(s, n):
+              a = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+              return re.sub(r"[^A-Za-z0-9]+", "_", a).strip("_")[:n]
+
+
+          def asset_name(path, title):
+              # GitHub は日本語などのファイル名を書き換えるため、パス由来のIDで一意にする
+              i = hashlib.sha1(path.encode()).hexdigest()[:10]
+              s = ascii_slug(title, 50)
+              return f"{s}__{i}.zip" if len(s) >= 3 else f"{i}.zip"
+
+
+          def tag_base(genre):
+              return "songs-" + ascii_slug(genre, 40).lower().replace("_", "-")
+
+
+          def load_db():
+              if os.path.exists(DB_PATH):
+                  with open(DB_PATH, encoding="utf-8") as f:
+                      return json.load(f)
+              return {"genres": {}, "songs": {}}
+
+
+          def save_db(db):
+              db["updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+              tmp = DB_PATH + ".tmp"
+              with open(tmp, "w", encoding="utf-8") as f:
+                  json.dump(db, f, ensure_ascii=False, separators=(",", ":"))
+              os.replace(tmp, DB_PATH)
+
+
+          def commit(msg):
+              if DRY:
+                  return
+              subprocess.run(["git", "add", DB_PATH], check=True)
+              if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode == 0:
+                  return
+              subprocess.run(["git", "commit", "-m", msg], check=True)
+              for _ in range(3):
+                  if subprocess.run(["git", "push"]).returncode == 0:
+                      return
+                  subprocess.run(["git", "pull", "--rebase", "--autostash"])
+
+
+          def gh(*args):
+              return subprocess.run(["gh", *args], capture_output=True, text=True)
+
+
+          def pick_release(db, genre):
+              rels = db["genres"].setdefault(genre, {"releases": []})["releases"]
+              if rels and rels[-1]["count"] < MAX_ASSETS:
+                  return rels[-1]
+              n = len(rels) + 1
+              tag = f"{tag_base(genre)}-{n}"
+              if not DRY and gh("release", "view", tag).returncode != 0:
+                  p = gh("release", "create", tag, "--title", f"{genre} #{n}",
+                         "--notes", f"ESE / {genre} の曲ごとの zip(#{n})", "--latest=false")
+                  if p.returncode != 0:
+                      raise RuntimeError("release create 失敗: " + p.stderr.strip())
+              r = {"tag": tag, "count": 0}
+              rels.append(r)
+              return r
+
+
+          def upload(tag, path):
+              if DRY:
+                  os.makedirs("dry_out", exist_ok=True)
+                  shutil.copy(path, os.path.join("dry_out", f"{tag}__{os.path.basename(path)}"))
+                  return
+              last = ""
+              for i in range(3):
+                  p = gh("release", "upload", tag, path, "--clobber")
+                  if p.returncode == 0:
+                      return
+                  last = (p.stderr or p.stdout).strip()
+                  time.sleep(10 * (i + 1))
+              raise RuntimeError("upload 失敗: " + last)
+
+
+          def fetch_to(url, dest, tries=3):
+              for i in range(tries):
+                  try:
+                      r = http(url)
+                      with open(dest, "wb") as f:
+                          shutil.copyfileobj(r, f, 1 << 20)
+                      return
+                  except Exception:
+                      if i == tries - 1:
+                          raise
+                      time.sleep(3 * (i + 1))
+
+
+          def build_zip(genre, title, sha, tmp):
+              files = [t for t in tree_entries(sha, True) if t["type"] == "blob"]
+              if not files:
+                  return None
+              name = asset_name(f"{genre}/{title}", title)
+              zpath = os.path.join(tmp, name)
+              part = os.path.join(tmp, "dl.part")
+              with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+                  for t in files:
+                      url = MEDIA + urllib.parse.quote(f"{genre}/{title}/{t['path']}")
+                      fetch_to(url, part)
+                      zf.write(part, f"{title}/{t['path']}")
+                      os.remove(part)
+              return name, zpath
+
+
+          def write_outputs(remaining, progress, aborted):
+              line = f"remaining={remaining}\nprogress={progress}\naborted={1 if aborted else 0}\n"
+              out = os.environ.get("GITHUB_OUTPUT")
+              if out:
+                  with open(out, "a") as f:
+                      f.write(line)
+              print(line.replace("\n", "  ").strip())
+
+
+          def main():
+              db = load_db()
+              genres = list_genres()
+              if ONLY:
+                  genres = [g for g in genres if g[0] == ONLY]
+              todo, listed = [], {}
+              for genre, gsha in genres:
+                  try:
+                      entries = [t for t in tree_entries(gsha, False) if t["type"] == "tree"]
+                  except Exception as e:
+                      print(f"一覧取得に失敗: {genre} ({e})", flush=True)
+                      continue
+                  listed[genre] = {t["path"]: t["sha"] for t in entries}
+                  print(f"{genre}: {len(entries)} 曲", flush=True)
+                  for t in sorted(entries, key=lambda x: x["path"]):
+                      if db["songs"].get(f"{genre}/{t['path']}", {}).get("sha") != t["sha"]:
+                          todo.append((genre, t["path"], t["sha"]))
+
+              # ESE から消えた曲を削除(一覧が極端に減っているときは安全のためスキップ)
+              prev_count = {}
+              for s in db["songs"].values():
+                  prev_count[s["genre"]] = prev_count.get(s["genre"], 0) + 1
+              removed = 0
+              for key, s in list(db["songs"].items()):
+                  g = s["genre"]
+                  if g not in listed or s["title"] in listed[g]:
+                      continue
+                  if len(listed[g]) < prev_count.get(g, 0) * 0.5:
+                      print(f"!! {g}: 曲数が半分未満に減っているため、削除をスキップします", flush=True)
+                      continue
+                  if not DRY:
+                      gh("release", "delete-asset", s["tag"], s["asset"], "-y")
+                  for r in db["genres"].get(g, {}).get("releases", []):
+                      if r["tag"] == s["tag"]:
+                          r["count"] = max(0, r["count"] - 1)
+                  del db["songs"][key]
+                  removed += 1
+              if removed:
+                  print(f"削除: {removed} 曲", flush=True)
+
+              print(f"処理対象: {len(todo)} 曲", flush=True)
+              done = since = consec = 0
+              aborted = False
+              skipped = set()
+              tmp = tempfile.mkdtemp()
+              try:
+                  for genre, title, sha in todo:
+                      if done >= MAX_PER_RUN or time.time() - START > STOP_AFTER:
+                          break
+                      key = f"{genre}/{title}"
+                      zpath = None
+                      try:
+                          res = build_zip(genre, title, sha, tmp)
+                          if res is None:
+                              print(f"スキップ(ファイルなし): {key}", flush=True)
+                              skipped.add(key)
+                              continue
+                          name, zpath = res
+                          size = os.path.getsize(zpath)
+                          if size > 1.9 * 2**30:
+                              print(f"スキップ(1.9GiB 超): {key}", flush=True)
+                              skipped.add(key)
+                              continue
+                          old = db["songs"].get(key)
+                          rel = None
+                          if old:
+                              tag = old["tag"]
+                          else:
+                              rel = pick_release(db, genre)
+                              tag = rel["tag"]
+                          upload(tag, zpath)
+                          if rel:
+                              rel["count"] += 1
+                          db["songs"][key] = {"genre": genre, "title": title, "sha": sha, "tag": tag,
+                                              "asset": name, "size": size}
+                          done += 1
+                          since += 1
+                          consec = 0
+                          print(f"[{done}] ok: {key}", flush=True)
+                          if since >= CHECKPOINT:
+                              save_db(db)
+                              commit(f"checkpoint: {done} songs")
+                              since = 0
+                      except Exception as e:
+                          consec += 1
+                          print(f"失敗: {key} ({e})", flush=True)
+                          if consec >= 5:
+                              print("!! 連続で失敗したため、この実行を終了します(レート制限の可能性)", flush=True)
+                              aborted = True
+                              break
+                      finally:
+                          if zpath and os.path.exists(zpath):
+                              os.remove(zpath)
+                      time.sleep(UPLOAD_SLEEP if not DRY else 0)
+              finally:
+                  shutil.rmtree(tmp, ignore_errors=True)
+                  save_db(db)
+                  commit(f"update songs.json ({done} songs)")
+
+              remaining = sum(1 for g, t, s in todo
+                              if f"{g}/{t}" not in skipped and db["songs"].get(f"{g}/{t}", {}).get("sha") != s)
+              write_outputs(remaining, done + removed, aborted)
+
+
+          main()
+          PYEOF
+          python3 -u build_songs.py
+
+      # 6時間の制限で途中で止まった場合は、自動で続きの実行を開始する
+      - name: Continue in a new run if work remains
+        if: steps.build.outputs.remaining != '0' && steps.build.outputs.progress != '0' && steps.build.outputs.aborted == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run build-songs.yml --ref "${{ github.ref_name }}"
